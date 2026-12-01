@@ -272,6 +272,15 @@ pub mod fake {
         }
     }
 
+    /// A device list a test can change, as plugging in a headset does.
+    pub struct ChangingDevices(pub std::sync::Mutex<Result<Vec<Device>, String>>);
+
+    impl DeviceSource for ChangingDevices {
+        fn list(&self) -> Result<Vec<Device>, String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
     pub fn mic(id: &str, default: bool) -> Device {
         Device {
             id: id.into(),

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, SyncSender};
@@ -14,7 +14,7 @@ use transcript::{Dir, Transcript};
 
 use crate::callalert::CallAlerts;
 use crate::config::{self, Config, SessionInfo};
-use crate::devices::{DeviceSource, SystemDevices};
+use crate::devices::{Device, DeviceSource, SystemDevices, media_device_infos};
 use crate::host::{Channel, ConnId, Host, LogLevel};
 use crate::media_objects;
 use crate::mediadevices;
@@ -33,6 +33,8 @@ enum Input {
     SessionChanged(SessionInfo),
     /// Work for the peer connections, queued by an engine callback on another thread.
     Deferred(Deferred),
+    /// The device list as it is now, from the device watcher (`Core::check_devices`).
+    Devices(Result<Vec<Device>, String>),
     Barrier(SyncSender<()>),
     Shutdown,
 }
@@ -43,6 +45,10 @@ pub struct Core {
     tx: Option<Sender<Input>>,
     join: Option<JoinHandle<()>>,
     config: Config,
+    devices: Arc<dyn DeviceSource>,
+    /// Dropping it stops the device watcher.
+    watcher_stop: Option<Sender<()>>,
+    watcher: Option<JoinHandle<()>>,
 }
 
 impl Core {
@@ -85,13 +91,38 @@ impl Core {
             host,
             config: config.clone(),
             session,
-            devices,
+            devices: devices.clone(),
             pcs: PeerConnections::new(engine, defer, surface, config.video),
             notify: Notifier::new(&config),
             alerts: CallAlerts::new(&config),
             transcript: None,
             disabled: false,
             conns: BTreeMap::new(),
+            device_conns: BTreeSet::new(),
+            announced: None,
+        };
+        // The device watcher lists devices off the dispatcher thread (`pactl` takes a few ms) and
+        // hands the list over; the dispatcher decides whether Teams needs telling.
+        let (watcher_stop, watcher) = match config.device_poll {
+            Some(every) => {
+                let (stop_tx, stop_rx) = mpsc::channel::<()>();
+                let tx = tx.clone();
+                let devices = devices.clone();
+                let join = thread::Builder::new()
+                    .name("teams-redir-dev".into())
+                    .spawn(move || {
+                        while let Err(mpsc::RecvTimeoutError::Timeout) =
+                            stop_rx.recv_timeout(every)
+                        {
+                            if tx.send(Input::Devices(devices.list())).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok();
+                (Some(stop_tx), join)
+            }
+            None => (None, None),
         };
         let join = thread::Builder::new()
             .name("teams-redir".into())
@@ -101,7 +132,16 @@ impl Core {
             tx: Some(tx),
             join: Some(join),
             config,
+            devices,
+            watcher_stop,
+            watcher,
         }
+    }
+
+    /// Lists the devices now and tells Teams if they changed since it last heard. The device
+    /// watcher does this every `Config::device_poll`.
+    pub fn check_devices(&self) {
+        self.send(Input::Devices(self.devices.list()));
     }
 
     pub fn wants_channel(&self, channel: Channel) -> bool {
@@ -141,6 +181,10 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        self.watcher_stop.take();
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
         self.send(Input::Shutdown);
         self.tx.take();
         if let Some(join) = self.join.take() {
@@ -180,6 +224,10 @@ struct State {
     disabled: bool,
     /// Open connections. Each has its own conversation with the host.
     conns: BTreeMap<ConnId, Channel>,
+    /// The connections that asked for the device list: they are told when it changes.
+    device_conns: BTreeSet<ConnId>,
+    /// The device list (the `enumerateDevices` array) Teams last heard.
+    announced: Option<serde_json::Value>,
 }
 
 impl State {
@@ -230,6 +278,7 @@ impl State {
             }
             Input::Closed(conn) => {
                 self.pcs.conn_closed(conn);
+                self.device_conns.remove(&conn);
                 let name = self.conns.remove(&conn).map_or("unknown", Channel::name);
                 self.log(
                     LogLevel::Info,
@@ -259,7 +308,58 @@ impl State {
                     }
                 }
             }
+            Input::Devices(list) => self.devices_now(list),
             Input::Barrier(_) | Input::Shutdown => {}
+        }
+    }
+
+    /// Sends `devicechange` when the devices differ from what Teams last heard: a headset
+    /// plugged in after the session started was otherwise never offered, and Teams kept using
+    /// the laptop's microphones (2026-11-19). The event is the Windows add-in's:
+    /// `MediaDevices` target without an id, `rpcEventArgs.mediaDevices` = the same array as
+    /// `enumerateDevices` (`msrdc-reply-structures.md` §4) [O]. A failed listing says nothing:
+    /// a sound server that hiccups must not look like every device going away.
+    fn devices_now(&mut self, list: Result<Vec<Device>, String>) {
+        let Ok(list) = list else {
+            return;
+        };
+        let Some(before) = self.announced.as_ref() else {
+            return;
+        };
+        let now = media_device_infos(&list);
+        if *before == now {
+            return;
+        }
+        let labels = |v: &serde_json::Value| -> BTreeSet<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| !matches!(d["deviceId"].as_str(), Some("default" | "communications")))
+                .filter_map(|d| d["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let (old, new) = (labels(before), labels(&now));
+        let added: Vec<_> = new.difference(&old).cloned().collect();
+        let removed: Vec<_> = old.difference(&new).cloned().collect();
+        self.log(
+            LogLevel::Info,
+            format!("devices changed: added {added:?}, removed {removed:?}; telling Teams"),
+        );
+        let event = envelope::event(
+            mediadevices::MEDIA_DEVICES,
+            None,
+            "devicechange",
+            serde_json::json!({ "mediaDevices": now }),
+        );
+        self.announced = Some(now);
+        let conns: Vec<ConnId> = self
+            .device_conns
+            .iter()
+            .copied()
+            .filter(|c| self.conns.get(c) == Some(&Channel::Webrtc))
+            .collect();
+        for conn in conns {
+            self.send(conn, Channel::Webrtc, &event);
         }
     }
 
@@ -358,6 +458,18 @@ impl State {
                     .collect()
             }
         };
+        // The list Teams now has, to compare later ones with.
+        if req.object_type == mediadevices::MEDIA_DEVICES
+            && req.name == "enumerateDevices"
+            && let Some(result) = replies
+                .first()
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .map(|v| v["result"].clone())
+                .filter(|r| r.is_array())
+        {
+            self.device_conns.insert(conn);
+            self.announced = Some(result);
+        }
         for reply in replies {
             self.send(conn, Channel::Webrtc, &reply);
         }
@@ -475,6 +587,14 @@ mod tests {
         env: &[(&str, &str)],
         devices: Vec<crate::devices::Device>,
     ) -> Core {
+        core_with_source(host, env, Arc::new(FakeDevices(Ok(devices))))
+    }
+
+    fn core_with_source(
+        host: &Arc<MockHost>,
+        env: &[(&str, &str)],
+        devices: Arc<dyn DeviceSource>,
+    ) -> Core {
         let state_dir =
             std::env::temp_dir().join(format!("teams-redir-core-{}", std::process::id()));
         let mut pairs: Vec<(String, String)> = env
@@ -488,6 +608,8 @@ mod tests {
         pairs.push(("TEAMS_REDIR_TRANSCRIPTS".into(), "off".into()));
         // The replays must not make sound on the machine that runs them.
         pairs.push(("TEAMS_REDIR_BUILTIN_TONES".into(), "off".into()));
+        // Device checks happen when a test asks for them, unless it sets an interval.
+        pairs.push(("TEAMS_REDIR_DEVICE_POLL_MS".into(), "off".into()));
         let config = Config::from_lookup(move |k| {
             pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
         });
@@ -497,7 +619,6 @@ mod tests {
             client_name: "FreeRDP".into(),
             client_version: "3.32.2".into(),
         };
-        let devices = Arc::new(FakeDevices(Ok(devices)));
         Core::with_devices(
             host.clone(),
             config,
@@ -628,6 +749,86 @@ mod tests {
         let ev = json_of(&out[0]);
         assert_eq!(ev["rpcEventName"], json!("sessioninfo"));
         assert_eq!(ev["rpcEventArgs"]["display"]["height"], json!(720));
+    }
+
+    const ENUMERATE: &[u8] =
+        br#"{"rpcObjectType":"MediaDevices","rpcName":"enumerateDevices","rpcArgs":[],"rpcCallId":3}"#;
+
+    fn device_events(host: &MockHost, conn: ConnId) -> Vec<Value> {
+        writes(host, conn)
+            .iter()
+            .map(|w| json_of(w))
+            .filter(|v| v["rpcEventName"] == json!("devicechange"))
+            .collect()
+    }
+
+    /// A headset plugged in after Teams listed the devices (2026-11-19: Teams kept the laptop's
+    /// microphones for the whole call, because nobody told it).
+    #[test]
+    fn a_headset_plugged_in_later_is_announced_to_who_listed_devices() {
+        let host = Arc::new(MockHost::default());
+        let source = Arc::new(ChangingDevices(Mutex::new(Ok(vec![
+            mic("laptop", true),
+            speaker("speaker", true),
+        ]))));
+        let c = core_with_source(&host, &[], source.clone());
+        c.channel_opened(1, Channel::Webrtc);
+        c.channel_opened(2, Channel::Webrtc);
+        // Nothing to compare with before Teams has listed the devices.
+        c.check_devices();
+        c.data(1, ENUMERATE);
+        c.flush();
+        // Unchanged: nothing.
+        c.check_devices();
+        c.flush();
+        assert!(device_events(&host, 1).is_empty());
+
+        *source.0.lock().unwrap() = Ok(vec![
+            mic("laptop", false),
+            mic("headset", true),
+            speaker("speaker", false),
+            speaker("headphones", true),
+        ]);
+        // A sound server that fails for a moment is not every device going away.
+        let real = std::mem::replace(&mut *source.0.lock().unwrap(), Err("pactl: gone".into()));
+        c.check_devices();
+        c.flush();
+        assert!(device_events(&host, 1).is_empty());
+        *source.0.lock().unwrap() = real;
+        c.check_devices();
+        c.check_devices();
+        c.flush();
+
+        let events = device_events(&host, 1);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let ev = &events[0];
+        assert_eq!(ev["rpcEventTarget"], json!({"rpcObjectType": "MediaDevices"}));
+        assert_eq!(ev["hr"], json!(0));
+        let list = ev["rpcEventArgs"]["mediaDevices"].as_array().unwrap();
+        assert!(list.iter().any(|d| d["deviceId"] == json!("headset")));
+        let default_in = list
+            .iter()
+            .find(|d| d["deviceId"] == json!("default") && d["kind"] == json!("audioinput"))
+            .unwrap();
+        assert_eq!(default_in["label"], json!("Default - Mic headset"));
+        // The connection that never listed devices is not told.
+        assert!(device_events(&host, 2).is_empty());
+    }
+
+    #[test]
+    fn the_watcher_notices_a_change_by_itself() {
+        let host = Arc::new(MockHost::default());
+        let source = Arc::new(ChangingDevices(Mutex::new(Ok(vec![mic("laptop", true)]))));
+        let c = core_with_source(&host, &[("TEAMS_REDIR_DEVICE_POLL_MS", "200")], source.clone());
+        c.channel_opened(1, Channel::Webrtc);
+        c.data(1, ENUMERATE);
+        c.flush();
+        *source.0.lock().unwrap() = Ok(vec![mic("laptop", false), mic("headset", true)]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while device_events(&host, 1).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(device_events(&host, 1).len(), 1);
     }
 
     #[test]

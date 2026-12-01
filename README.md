@@ -40,11 +40,12 @@ calls with real people, one-to-one and in a scheduled meeting.
 | Teams shows "AVD media optimized" | **Sending your own screen** is built but not yet tried in a call. Click Teams' "Screen" tile, then pick the monitor or window in the desktop's own share dialog (xdg-desktop-portal on Wayland) |
 | Microphone, speaker and camera lists, with the default devices | Sharing several monitors at once, or a window chosen from Teams' own picker |
 | Sending your own camera video in a call (two-person call, 720p at 30 fps) | |
-| Audio calls: the microphone is sent and remote audio plays | Choosing a different microphone or speaker in the middle of a call is untested |
+| Audio calls: the microphone is sent and remote audio plays | Switching to a headset plugged in during a call: Teams is told (`devicechange`), but the switch itself is untested |
 | Incoming calls: ringing tone and a desktop notification (a desktop in do-not-disturb hides it) | Downloading the tones from Microsoft; an installer or distro package |
 | Ringing and call-ended tones (from local files, or a plain built-in tone) | HID devices (headset buttons) |
 | Joining a scheduled meeting: audio works, and other people's video and a shared screen show up, each in its own window | Video placed inside the Teams window instead of its own windows |
-| Teams' device settings preview of the webcam (V4L2, MJPEG or YUYV), in its own window | Several cameras at once, and unplugging or plugging a camera during a call |
+| Teams' device settings preview of the webcam (V4L2, MJPEG or YUYV), in its own window | Several cameras at once; a camera unplugged while in use |
+| Devices plugged in or removed after connecting (headsets, microphones, speakers, cameras) reach Teams' device list within about 2 s | |
 | The data channel, stats, ICE and DTLS that Teams expects | Hardware video encoding (opt-in, and it crashed once; see the [FAQ](#faq)) |
 | H.264 / VP8 / VP9 / AV1 video, checked against the real engine on a real camera | |
 
@@ -180,6 +181,7 @@ Environment variables of the FreeRDP process:
 | `TEAMS_REDIR_BUILTIN_TONES` | `off`: no made-up tone for a sound that has no file |
 | `TEAMS_REDIR_VIDEO` | `off`: do not offer video (no cameras, no video codecs, no screen sharing) |
 | `TEAMS_REDIR_SCREENSHARE` | `off`: do not offer screen sharing |
+| `TEAMS_REDIR_DEVICE_POLL_MS` | How often devices are checked for changes, which Teams is told (default 2000; `off` stops it) |
 | `TEAMS_REDIR_VIDEO_HELPER` | Path of `teams-redir-video`; default: next to the add-in, then `PATH` |
 | `TEAMS_REDIR_VIDEO_OPEN_DELAY_MS` | How long a picture must keep coming before its window opens (default 700) |
 | `TEAMS_REDIR_VIDEO_KEEP_MS` | How long a window stays after its element closed, for the next one to take over (default 5000; 0 closes at once) |
